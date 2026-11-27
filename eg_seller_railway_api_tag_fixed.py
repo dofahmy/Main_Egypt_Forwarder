@@ -1019,7 +1019,61 @@ def _clear_thread_loop():
     except Exception:
         pass
 
-_EXECUTOR = ThreadPoolExecutor(max_workers=1, initializer=_clear_thread_loop)
+# Browser calls must be serialized because they share one persistent Chromium profile.
+# An async Telegram watchdog cannot detect a stuck single-worker browser queue.
+import threading as _browser_threading
+_BROWSER_STATE_LOCK = _browser_threading.Lock()
+_BROWSER_STATE = {"active": None, "since": 0.0, "pending": 0}
+_BROWSER_LIMIT = max(180, int(os.getenv("BROWSER_STALL_SECONDS", "360")))
+
+class _MonitoredBrowserExecutor(ThreadPoolExecutor):
+    def submit(self, fn, /, *args, **kwargs):
+        label = getattr(fn, "__name__", "browser_job")
+        with _BROWSER_STATE_LOCK:
+            _BROWSER_STATE["pending"] += 1
+        def run():
+            with _BROWSER_STATE_LOCK:
+                _BROWSER_STATE["pending"] -= 1
+                _BROWSER_STATE["active"] = label
+                _BROWSER_STATE["since"] = time.monotonic()
+            print(f"   📸 [BROWSER] START {label} (queued={_BROWSER_STATE['pending']})", flush=True)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                with _BROWSER_STATE_LOCK:
+                    _BROWSER_STATE["active"] = None
+                    _BROWSER_STATE["since"] = 0.0
+                print(f"   📸 [BROWSER] END {label}", flush=True)
+        try:
+            return super().submit(run)
+        except BaseException:
+            with _BROWSER_STATE_LOCK:
+                _BROWSER_STATE["pending"] -= 1
+            raise
+
+def _browser_stall_guard():
+    # Starts only in Railway and does not depend on the asyncio event loop.
+    last_report = 0.0
+    while True:
+        time.sleep(15)
+        with _BROWSER_STATE_LOCK:
+            active = _BROWSER_STATE["active"]
+            since = _BROWSER_STATE["since"]
+            pending = _BROWSER_STATE["pending"]
+        age = time.monotonic() - since if active and since else 0
+        if age >= 60 and time.monotonic() - last_report > 60:
+            print(f"   🩺 [BROWSER] busy={active} for {age:.0f}s; queued={pending}", flush=True)
+            last_report = time.monotonic()
+        if age > _BROWSER_LIMIT:
+            print(f"🚨 [BROWSER] {active} stuck for {age:.0f}s; queued={pending}; restarting Railway worker", flush=True)
+            os._exit(74)
+
+_EXECUTOR = _MonitoredBrowserExecutor(max_workers=1, initializer=_clear_thread_loop)
+if SERVER_MODE and _env_bool("WATCHDOG_ENABLED", True):
+    _browser_threading.Thread(target=_browser_stall_guard, daemon=True,
+                              name="railway-browser-watchdog").start()
+    print(f"🩺 [BROWSER] serialized browser watchdog enabled; stall limit={_BROWSER_LIMIT}s", flush=True)
+
 def _read_price_from_page(asin, smid=None):
     """يفتح صفحة المنتج (بالـ smid) ويقرا السعر الفعلي الظاهر — عشان لو الـ API
        رجّع سعر قديم/غلط، ناخد السعر الحقيقي من الصفحة. يرجّع رقم أو None."""
