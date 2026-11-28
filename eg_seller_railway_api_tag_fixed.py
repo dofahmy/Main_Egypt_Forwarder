@@ -991,7 +991,9 @@ def _hunter_post_text(text, channel, parse_mode=None, caption=False):
             raw = _html.escape(plain)
     return raw + footer, 'html'
 MELOOK_CHANNEL = "@melook_content"
-# لو True: أي بوست يروح Hunter يروح كمان melook (بتاج burmito-21) — بيتحدد بسؤال أول التشغيل
+NOON_RR_CHANNEL = "@NoonDealsEgy"
+NOON_RR_TAG = "fromnoony-21"
+# If enabled, each successful Hunter post is also sent to exactly ONE RR destination.
 MIRROR_HUNTER_TO_MELOOK = False
 HALA_ALLOWED_SOURCES = set()   # مفيش مصدر بيتبعت على هالة تلقائياً (دينا ليها توجيه خاص)
 # توجيه خاص لكل مصدر: قنوات هدف محددة (بيتغلّب على التوجيه العام)
@@ -1007,6 +1009,7 @@ DINA_MARKER = "\u200b\u200c\u200b"   # ZWSP + ZWNJ + ZWSP
 CHANNEL_TAG_OVERRIDE = {
     "@HalaOffersEgypt": "burmito-21",
     "@melook_content": "burmito-21",   # أي حاجة تروح ملوك أو حلا تاخد burmito-21
+    "@NoonDealsEgy": "fromnoony-21",
 }
 # ============ السكرين شوت (في thread منفصل) ============
 _PROFILE = os.getenv("PLAYWRIGHT_PROFILE", str(DATA_DIR / "amazon_browser_profile"))
@@ -2628,8 +2631,9 @@ client = TelegramClient(
     timeout=30,
 )
 def _retag_all_links(text, new_tag):
-    new_tag = "burmito-21"
-    """يحط/يستبدل tag في كل لينك أمازون في النص (للنص الخام passthrough)"""
+    """Replace Amazon affiliate tags with the DESTINATION channel tag."""
+    if not new_tag or not re.fullmatch(r"[A-Za-z0-9-]+", new_tag):
+        raise ValueError("Invalid destination Amazon affiliate tag")
     def _fix(url):
         if "tag=" in url:
             return re.sub(r'([?&]tag=)[^&\s]+', r'\1' + new_tag, url)
@@ -2830,7 +2834,7 @@ async def _send_multi_promo_post(client, uname, src_name, resolved_text, msg):
                 for _, k in reserved:
                     latest.pop(k, None)
                 save_sent_today(latest)
-    # Preserve Hunter→Melook/Hala round-robin with the first verified shot.
+    # Preserve Hunter→Melook/Hala/NoonDealsEgy round-robin with the first verified shot.
     if hunter_sent_text and MIRROR_HUNTER_TO_MELOOK:
         await _mirror_to_melook_hala(hunter_sent_text, hunter_sent_shot, msg)
     return True
@@ -3609,11 +3613,13 @@ async def _register_source_handlers():
     client.add_event_handler(_watched_message_handler, events.NewMessage(chats=valid))
     client.add_event_handler(edit_handler, events.MessageEdited(chats=valid))
     if MIRROR_HUNTER_TO_MELOOK:
-        print(f"   📢 Hunter mirror enabled (tag burmito-21)")
+        print("   📢 Hunter RR enabled: Melook (burmito-21) → Hala (burmito-21) → NoonDealsEgy (fromnoony-21)")
 
 async def _mirror_to_melook_hala(built_text, shot, msg):
-    """ينقل نفس البوست المبني والسكرين شوت اللي راح Hunter لقناة واحدة بالقرعة
-       (ملوك أو حلا) — مفيش تكرار، وكل قناة ليها شكل الإيموجي بتاعها."""
+    """Mirror each successful Hunter post to ONE of three destinations in round robin.
+
+    Each destination gets its own affiliate tag; duplicates stay suppressed.
+    """
     if not built_text:
         return
     global SENT_TODAY
@@ -3632,12 +3638,13 @@ async def _mirror_to_melook_hala(built_text, shot, msg):
     rr_index = 0
     try:
         with open(rr_path, "r", encoding="utf-8") as f:
-            rr_index = int(json.load(f).get("next_index", 0)) % 2
+            rr_index = int(json.load(f).get("next_index", 0)) % 3
     except (FileNotFoundError, ValueError, TypeError, json.JSONDecodeError, OSError):
         pass
     rr_destinations = [
         (MELOOK_CHANNEL, "burmito-21"),
         (HALA_CHANNEL, "burmito-21"),
+        (NOON_RR_CHANNEL, NOON_RR_TAG),
     ]
     chan, chan_tag = rr_destinations[rr_index]
     print(f"\n📢 [Hunter→{chan}] بوست: {built_text[:45]}...")
@@ -3659,7 +3666,7 @@ async def _mirror_to_melook_hala(built_text, shot, msg):
         save_sent_today(SENT_TODAY)
         try:
             with open(rr_path + ".tmp", "w", encoding="utf-8") as f:
-                json.dump({"next_index": (rr_index + 1) % 2}, f)
+                json.dump({"next_index": (rr_index + 1) % len(rr_destinations)}, f)
             os.replace(rr_path + ".tmp", rr_path)
         except OSError as err:
             print(f"   ⚠️ RR state could not be saved: {err}")
@@ -3777,7 +3784,7 @@ def _run_forever():
         ACTIVE_SOURCES.discard("yo_ayman")  # Removed source; ignore legacy Railway variable
         MIRROR_HUNTER_TO_MELOOK = _env_bool("MIRROR_HUNTER_TO_MELOOK", True)
         print(f"☁️ Railway active sources: {', '.join(sorted(ACTIVE_SOURCES))}")
-        print(f"☁️ Mirror Hunter → Melook/Hala: {MIRROR_HUNTER_TO_MELOOK}")
+        print(f"☁️ Mirror Hunter → Melook/Hala/NoonDealsEgy RR: {MIRROR_HUNTER_TO_MELOOK}")
         if not API_ID or not API_HASH:
             raise RuntimeError("Missing TELEGRAM_API_ID / TELEGRAM_API_HASH")
         if not _SESSION_STRING and not Path(str(_SESSION_SOURCE) + ".session").is_file():
