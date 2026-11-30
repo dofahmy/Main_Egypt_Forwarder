@@ -1225,17 +1225,28 @@ def _build_price_line(data):
             _parts.append(f"كوبون {coupon_amount} جنيه")
         options.append((p, "بعد خصم " + " و".join(_parts)))
 
-    # 3) احصل على X بسعر Y (متوسط القطعة)
-    if bxpy_get and bxpy_pay:
-        p = (orig * bxpy_pay) / bxpy_get
-        options.append((p, f"عند شراء {bxpy_get} قطع"))
+    # لا نحسب عرض «X بسعر Y» من السعر الأصلي المشطوب.
+    # ولا ندمجه تلقائياً مع خصم الصفحة؛ قد تكون العروض غير قابلة للجمع عند الدفع.
+    # نعرض السعر الحالي أساساً، وخصم الكمية منفصلاً وبصيغة مشروطة.
+    def _money_exact(amount):
+        # تجنب قص الكسور: 37.99 لا تصبح 37.
+        return f"{amount:,.0f}" if float(amount).is_integer() else f"{amount:,.2f}"
 
-    if not options:
-        return f"💰 السعر : <b>{_fmt_price(cur)} جنيه</b>"
+    if options:
+        best_price, best_desc = min(options, key=lambda x: x[0])
+        # باقي خصومات الدفع والكوبونات تظل كما كانت، مع عرض السعر الأساسي للمقارنة.
+        line = f"💰 السعر : <b>{_money_exact(best_price)} جنيه</b> ({best_desc})"
+    else:
+        line = f"💰 السعر : <b>{_money_exact(cur)} جنيه</b>"
+        if disc and orig and orig > cur:
+            line += f"\n📉 خصم {disc:.0f}% (بدلاً من {_fmt_price(orig)} جنيه)"
 
-    # نختار الأرخص
-    best_price, best_desc = min(options, key=lambda x: x[0])
-    return f"💰 السعر : <b>{_fmt_price(best_price)} جنيه</b> ({best_desc})"
+    if bxpy_get and bxpy_pay and bxpy_get > bxpy_pay > 0:
+        effective = float(cur) * bxpy_pay / bxpy_get
+        line += (f"\n🛒 عرض كمية: {bxpy_get} قطع بسعر {bxpy_pay}"
+                 f" — متوسط {_money_exact(effective)} جنيه للقطعة"
+                 " إذا احتُسب العرض على السعر الحالي عند الدفع")
+    return line
 
 def _draw_crown(draw, cx, cy, size, color=(255, 200, 40), outline=(220, 160, 0), angle=-28):
     """تاج مائل فاضي من جوّه (حدود بس) — 3 رؤوس، الأوسط أطول، قاعدة منحنية."""
