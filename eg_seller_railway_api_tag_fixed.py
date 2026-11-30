@@ -1151,7 +1151,10 @@ _LAST_EXTRA_DISC = {}
 def _parse_extra_discounts(page_text):
     """يطلّع الخصومات الإضافية من نص صفحة المنتج:
        {pay_pct, coupon_pct, coupon_amount, qty_pct, qty_num, bxpy_get, bxpy_pay}"""
-    norm = (page_text or "").replace("\xa0", " ").replace("\u202f", " ")
+    # Amazon may render Arabic-Indic digits and different Arabic spellings.
+    _digits = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+    norm = (page_text or "").translate(_digits).replace("\xa0", " ").replace("\u202f", " ")
+    norm = re.sub(r"[\u200b-\u200f\u2060]", "", norm)
     # نشيل التشكيل (شدة/فتحة/كسرة/ضمة...) عشان "وفِّر" و"وفّر" و"وفر" يتعاملوا زي بعض
     norm = re.sub(r'[\u0617-\u061A\u064B-\u0652\u0670]', '', norm)
     out = {"pay_pct": 0, "coupon_pct": 0, "coupon_amount": 0, "qty_pct": 0,
@@ -1165,7 +1168,14 @@ def _parse_extra_discounts(page_text):
     if m:
         out["qty_pct"] = int(m.group(1)); out["qty_num"] = int(m.group(2))
     # احصل على X بسعر Y (اشتري X وادفع سعر Y)
-    m = re.search(r'احصل على\s*(\d+)\s*بسعر\s*(\d+)', norm)
+    m = re.search(
+        r'(?:احصل\s+على|اشتر(?:ي|ى)?|اشتري|خذ|اختر)\s*'
+        r'(\d+)\s*(?:قطع|قطعة|منتجات|سلع|من\s+المنتج)?\s*'
+        r'(?:بسعر|بثمن|وادفع\s+(?:ثمن|سعر)|وادفع\s+سعر)\s*'
+        r'(\d+)', norm, flags=re.IGNORECASE)
+    if not m:
+        # English quantity deals, often present alongside Arabic product text.
+        m = re.search(r'\bbuy\s+(\d+)\s+(?:for\s+the\s+price\s+of|for)\s+(\d+)\b', norm, re.I)
     if m:
         out["bxpy_get"] = int(m.group(1)); out["bxpy_pay"] = int(m.group(2))
     # كوبون نسبة أو مبلغ
@@ -1524,11 +1534,18 @@ def _shot_and_price_sync(asin, smid=None):
                     pass
 
             # نقرا الخصومات الإضافية من الصفحة (وفر عند الدفع/كوبون/كمية)
+            _LAST_EXTRA_DISC.pop(asin, None)
             try:
                 _body = page.evaluate("() => document.body.innerText")
-                _LAST_EXTRA_DISC[asin] = _parse_extra_discounts(_body)
-            except Exception:
-                pass
+                _found_extra = _parse_extra_discounts(_body)
+                _LAST_EXTRA_DISC[asin] = _found_extra
+                if any(_found_extra.values()):
+                    print(f"   🛒 [EXTRA OFFERS] {asin}: {_found_extra}", flush=True)
+                else:
+                    print(f"   ℹ️ [EXTRA OFFERS] {asin}: no matching discount text on page", flush=True)
+            except Exception as _extra_err:
+                _LAST_EXTRA_DISC[asin] = {}
+                print(f"   ⚠️ [EXTRA OFFERS] {asin}: page text unavailable: {type(_extra_err).__name__}", flush=True)
 
             if not img_box or not center_box or not price_box:
                 print(f"   🛑 [SHOT] {asin}: incomplete product layout — skipping screenshot", flush=True)
