@@ -1255,7 +1255,7 @@ def _build_price_line(data):
         effective = float(cur) * bxpy_pay / bxpy_get
         line += (f"\n🛒 عرض كمية: {bxpy_get} قطع بسعر {bxpy_pay}"
                  f" — متوسط {_money_exact(effective)} جنيه للقطعة"
-                 " إذا احتُسب العرض على السعر الحالي عند الدفع")
+                 )
     return line
 
 def _draw_crown(draw, cx, cy, size, color=(255, 200, 40), outline=(220, 160, 0), angle=-28):
