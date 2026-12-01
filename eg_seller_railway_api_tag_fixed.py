@@ -467,14 +467,38 @@ def _fmt_price(v):
 def _esc(s):
     """نحمي النص من رموز HTML اللي بتلخبط تليجرام"""
     return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-def build_multi_post(items, tag, uname=None):
-    """بوست واحد فيه كذا منتج — items = [(asin, data), ...]"""
+def _amazon_compact_title(title, max_words=6):
+    """A shorter label made ONLY from the verified Amazon API product title.
+
+    Never use source-channel claims or invent a generic summary. Avoid cutting
+    inside a word/ASIN/model token; the original full title remains available
+    for filters and product metadata.
+    """
+    clean = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not clean:
+        return ""
+    # Amazon product titles often put variants and marketing boilerplate after
+    # the first comma. Keep the main product name, then cap at word boundaries.
+    first = re.split(r"[,،؛;]", clean, maxsplit=1)[0].strip()
+    words = (first or clean).split()
+    return " ".join(words[:max_words])
+
+
+def build_multi_post(items, tag, uname=None, max_title_words=6):
+    """One compact photo caption for multiple products, sourced from Amazon API.
+
+    All qualifying products retain their prices, discounts and purchase links.
+    Titles only are shortened at word boundaries. No affiliate URLs are cut.
+    """
     import random
     lines = [random.choice(load_headlines()), ""]
     for asin, d in items:
-        lines.append(f"⬅️ {_esc(d['title'])}")
+        title = _amazon_compact_title(d.get('title'), max_title_words)
+        if not title:
+            raise ValueError(f'Amazon returned empty title for {asin}')
+        lines.append(f"⬅️ {_esc(title)}")
         price_line = f"{random.choice(PRICE_ICONS)} {_fmt_price(d['cur'])} جنيه"
-        if d['orig'] and d['orig'] > d['cur']:
+        if d.get('orig') and d['orig'] > d['cur']:
             price_line += f"  ({random.choice(DISCOUNT_ICONS)} خصم {d['disc']:.0f}%)"
         lines.append(price_line)
         lines.append(f"🔗 {_buy_link(asin, tag, (d or {}).get('seller_id'))}")
@@ -483,6 +507,24 @@ def build_multi_post(items, tag, uname=None):
             lines.append(_rl)
         lines.append("")
     return "\n".join(lines).strip()
+
+
+def build_fitting_multi_post(items, tag, uname=None):
+    """Fit all Amazon products and links into ONE photo caption, including footer.
+
+    Telegram photo captions have a 1024 UTF-16-unit limit. Use a safe 1000-unit
+    ceiling for emojis and markup, rather than truncating product URLs or
+    silently splitting the post into more messages.
+    """
+    for words in (8, 7, 6, 5, 4, 3, 2):
+        result = build_multi_post(items, tag, uname, max_title_words=words)
+        hunter_text, _ = _hunter_post_text(result, HUNTER_CHANNEL, None, caption=False)
+        if max(_telegram_utf16_visible_len(result), _telegram_utf16_visible_len(hunter_text)) <= 1000:
+            print(f"   📝 [COMPACT MULTI] {len(items)} products; {words} title words; one photo caption; "
+                  f"visible={_telegram_utf16_visible_len(hunter_text)} UTF-16 units", flush=True)
+            return result
+    raise ValueError('Multi-product caption cannot fit every Amazon item, price, link and footer in one photo; no incomplete post sent')
+
 # ============ كلمات ممنوعة تماماً (البوست بيتلغى لو فيه أي كلمة منها) ============
 # الكلمات في ملف خارجي blocked_words_eg.txt — تقدري تعدّليه من غير ما تلمسي الكود
 # بنفحص: نص البوست الأصلي + عنوان المنتج + كلمة البحث
@@ -990,6 +1032,93 @@ def _hunter_post_text(text, channel, parse_mode=None, caption=False):
             plain = plain[:budget].rstrip()
             raw = _html.escape(plain)
     return raw + footer, 'html'
+
+# Long Telegram photo captions are limited to 1024 visible characters.
+# Never truncate a product title, URL, or the Hunter footer to fit a caption.
+def _visible_telegram_len(value):
+    import html as _html
+    return len(_html.unescape(re.sub(r'<[^>]*>', '', value or '')))
+
+
+def _telegram_utf16_visible_len(value):
+    """Count Telegram-displayed UTF-16 units, including astral emoji as two."""
+    import html as _html
+    plain = _html.unescape(re.sub(r'<[^>]*>', '', value or ''))
+    return len(plain.encode('utf-16-le')) // 2
+
+
+def _telegram_text_chunks(full_text, max_visible=3500):
+    """Split long posts at product/offer boundaries; preserve every link and footer.
+
+    3500 rather than 4096 leaves room for Telegram Unicode/entity accounting.
+    Reject an abnormally long individual block instead of silently truncating it.
+    """
+    blocks = re.split(r'\n\s*\n', (full_text or '').strip())
+    chunks = []
+    current = ''
+    for block in blocks:
+        if not block.strip():
+            continue
+        if _visible_telegram_len(block) > max_visible:
+            # Avoid splitting an affiliate URL or breaking an HTML entity.
+            lines = block.split('\n')
+            for line in lines:
+                if _visible_telegram_len(line) > max_visible:
+                    raise ValueError('Single line too long for Telegram; refusing to cut affiliate links')
+            pieces = []
+            piece = ''
+            for line in lines:
+                candidate = piece + ('\n' if piece else '') + line
+                if _visible_telegram_len(candidate) > max_visible and piece:
+                    pieces.append(piece)
+                    piece = line
+                else:
+                    piece = candidate
+            if piece:
+                pieces.append(piece)
+        else:
+            pieces = [block]
+        for piece in pieces:
+            candidate = current + ('\n\n' if current else '') + piece
+            if current and _visible_telegram_len(candidate) > max_visible:
+                chunks.append(current)
+                current = piece
+            else:
+                current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def _send_complete_post(client, chan, content, parse_mode, media=None,
+                              photo_caption=None, force_document=False, single_caption_only=False):
+    """Send every product and link without any [:1024] truncation.
+
+    For long photo posts, send the image first then the complete text as one or
+    more replies. The footer remains at the very end of the text. A failure
+    propagates so that a truncated post is never recorded as successfully sent.
+    """
+    if not media:
+        chunks = _telegram_text_chunks(content)
+        last = None
+        for chunk in chunks:
+            last = await client.send_message(chan, chunk, parse_mode=parse_mode)
+        return last
+    full = content or ''
+    if single_caption_only and _telegram_utf16_visible_len(full) > 1024:
+        raise ValueError("Compact multi-product caption exceeds Telegram limit; refusing to split or cut links")
+    if _telegram_utf16_visible_len(full) <= 1024:
+        return await client.send_file(chan, media, caption=full,
+                                      parse_mode=parse_mode, force_document=force_document)
+    chunks = _telegram_text_chunks(full)
+    print(f'   📄 [LONG POST] {chan}: photo + {len(chunks)} full-text message(s); no truncation', flush=True)
+    photo = await client.send_file(chan, media,
+                                   caption=photo_caption or '🛍️ العروض والروابط كاملة في الرسالة التالية',
+                                   force_document=force_document)
+    for chunk in chunks:
+        await client.send_message(chan, chunk, parse_mode=parse_mode, reply_to=photo.id)
+    return photo
+
 MELOOK_CHANNEL = "@melook_content"
 NOON_RR_CHANNEL = "@NoonDealsEgy"
 NOON_RR_TAG = "fromnoony-21"
@@ -2824,34 +2953,17 @@ async def _send_multi_promo_post(client, uname, src_name, resolved_text, msg):
                 brand_phrase = _promo_brands_caption(item['brands'])
                 sections.append(f"🎁 {item['title']}{brand_phrase}\n🔗 {new_url}")
             caption = '\n\n'.join(sections)
-            footer_allowance = 65 if chan == HUNTER_CHANNEL else 0
-            if len(caption) + footer_allowance > 1024:
-                # Reduce the number of sidebar names, not the offer titles or
-                # URLs. At least one verified Amazon brand remains per offer.
-                for brand_limit in (3, 2, 1):
-                    shorter = []
-                    for item in selected:
-                        link, _ = retag(item['url'], tag)
-                        shorter.append(f"🎁 {item['title']}{_promo_brands_caption(item['brands'], brand_limit)}\n🔗 {link}")
-                    caption = '\n\n'.join(shorter)
-                    if len(caption) + footer_allowance <= 1024:
-                        break
-            if len(caption) + footer_allowance > 1024:
-                raise ValueError('Multiple promotions with Amazon sidebar brands exceed Telegram photo caption limit')
+            # Never cut verified titles or URLs for the 1024-character photo cap.
+            # Long offers use photo + full-text replies via _send_complete_post.
             # Use ONLY the first eligible offer's actual Amazon product screenshot.
             # Remaining eligible offers appear as Arabic Amazon titles + links in caption.
             first_shot = selected[0]['shot']
             framed = add_frame(first_shot, tag)
-            publish_caption, publish_mode = _hunter_post_text(caption, chan, None, caption=True)
-            import html as _html
-            visible_caption = _html.unescape(re.sub(r'<[^>]+>', '', publish_caption))
-            if len(visible_caption) > 1024:
-                raise ValueError('Promotion caption exceeds 1024 Telegram characters')
+            publish_caption, publish_mode = _hunter_post_text(caption, chan, None, caption=False)
             import io
             media = io.BytesIO(framed)
             media.name = 'amazon_promotion.jpg'
-            await client.send_file(chan, media, caption=publish_caption, parse_mode=publish_mode,
-                                   force_document=False)
+            await _send_complete_post(client, chan, publish_caption, publish_mode, media=media)
             print(f'   ✅ [MULTI PROMO] sent {len(selected)} confirmed offers as ONE post (first Amazon screenshot only) to {chan}', flush=True)
             if chan == HUNTER_CHANNEL:
                 hunter_sent_text, hunter_sent_shot = caption, first_shot
@@ -2934,9 +3046,8 @@ async def _send_promo_post(client, uname, src_name, promo_text, first_promo_url,
             import io
             img = io.BytesIO(shot)
             img.name = "promo.jpg"
-            promo_caption, promo_pm = _hunter_post_text(chan_text, chan, None, caption=True)
-            await client.send_file(chan, img, caption=promo_caption[:1024] if chan != HUNTER_CHANNEL else promo_caption,
-                                   force_document=False, parse_mode=promo_pm)
+            promo_caption, promo_pm = _hunter_post_text(chan_text, chan, None, caption=False)
+            await _send_complete_post(client, chan, promo_caption, promo_pm, media=img)
             print(f"   ✅ اتبعت بوست البروموشنز على {chan} (تاج {chan_tag})")
             SENT_TODAY[f"{dedup_key}:{chan}"] = _now_ts()
             save_sent_today(SENT_TODAY)
@@ -3231,7 +3342,12 @@ async def handler(event):
                 is_women = True          # لو فيه منتج نسائي واحد → استثني Hala
         multi_items = items
         if items:
-            new_text = build_multi_post(items, tag, uname)
+            try:
+                new_text = build_fitting_multi_post(items, tag, uname)
+            except ValueError as compact_error:
+                print(f"   ⛔ [COMPACT MULTI] {compact_error}", flush=True)
+                _release_all()
+                return
             built = True
             print(f"   ✏️ اتبنى بوست بـ {len(items)} منتج (من {len(all_asins)})")
             if is_women and WOMEN_CLOTHING_EXCLUDE:
@@ -3404,15 +3520,17 @@ async def handler(event):
                 framed_shot = add_frame(shot, effective_tag)
                 img = io.BytesIO(framed_shot)
                 img.name = "product.jpg"
-                sent_msg = await client.send_file(chan, img, caption=hunter_media_text[:1024] if chan != HUNTER_CHANNEL else hunter_media_text, force_document=False, parse_mode=hunter_media_pm)
+                full_media_text, full_media_pm = chan_text, pm
+                sent_msg = await _send_complete_post(client, chan, full_media_text, full_media_pm, media=img, single_caption_only=bool(multi_items))
                 print(f"   ✅ اتبعت بالسكرين شوت على {chan}" + (f" (تاج {chan_tag})" if chan_tag else ""))
             elif msg.media and not is_protected:
                 # صورة البوست الأصلي (للقنوات غير المحمية)
-                sent_msg = await client.send_file(chan, msg.media, caption=hunter_media_text[:1024] if chan != HUNTER_CHANNEL else hunter_media_text, parse_mode=hunter_media_pm)
+                full_media_text, full_media_pm = chan_text, pm
+                sent_msg = await _send_complete_post(client, chan, full_media_text, full_media_pm, media=msg.media, single_caption_only=bool(multi_items))
                 print(f"   ✅ اتبعت بصورة البوست الأصلي على {chan}" + (f" (تاج {chan_tag})" if chan_tag else ""))
             else:
                 # نص بس (قناة محمية من غير سكرين شوت، أو بوست من غير ميديا)
-                sent_msg = await client.send_message(chan, chan_text, parse_mode=pm)
+                sent_msg = await _send_complete_post(client, chan, chan_text, pm)
                 note = " (محمية — نص بس)" if (msg.media and is_protected) else ""
                 print(f"   ✅ اتبعت نص بس على {chan}{note}" + (f" (تاج {chan_tag})" if chan_tag else ""))
             sent_ok = True
@@ -3457,10 +3575,9 @@ async def handler(event):
                     if shot:
                         import io
                         img2 = io.BytesIO(shot); img2.name = "product.jpg"
-                        sent_msg = await client.send_file(chan, img2, caption=media_plain if chan == HUNTER_CHANNEL else plain[:1024],
-                                                          force_document=False, parse_mode='html' if chan == HUNTER_CHANNEL else None)
+                        sent_msg = await _send_complete_post(client, chan, plain, 'html' if chan == HUNTER_CHANNEL else None, media=img2, single_caption_only=bool(multi_items))
                     elif msg.media and not is_protected:
-                        sent_msg = await client.send_file(chan, msg.media, caption=media_plain if chan == HUNTER_CHANNEL else plain[:1024], parse_mode='html' if chan == HUNTER_CHANNEL else None)
+                        sent_msg = await _send_complete_post(client, chan, plain, 'html' if chan == HUNTER_CHANNEL else None, media=msg.media, single_caption_only=bool(multi_items))
                     else:
                         sent_msg = await client.send_message(chan, plain, parse_mode='html' if chan == HUNTER_CHANNEL else None)
                     print(f"   ✅ اتبعت على {chan} (من غير تنسيق — fallback)")
@@ -3476,7 +3593,7 @@ async def handler(event):
     # لو مفعّل والبوست راح Hunter → ننقل نفس البوست المبني والسكرين شوت لملوك وحلا
     # (مش النص وصورة المصدر الأصلي — البوست بتاعنا اللي راح Hunter)
     if MIRROR_HUNTER_TO_MELOOK and hunter_sent_ok:
-        await _mirror_to_melook_hala(new_text, shot, msg)
+        await _mirror_to_melook_hala(new_text, shot, msg, single_caption_only=bool(multi_items))
 SOURCE_CHANNELS = list(SOURCES.keys())
 # القنوات النشطة في التشغيلة الحالية (بتتحدد بالسؤال أول التشغيل)
 # افتراضياً كلها نشطة — لو المستخدم مااختارش، البوت يشتغل عادي على الكل
@@ -3643,7 +3760,7 @@ async def _register_source_handlers():
     if MIRROR_HUNTER_TO_MELOOK:
         print("   📢 Hunter RR enabled: Melook (burmito-21) → Hala (burmito-21) → NoonDealsEgy (fromnoony-21)")
 
-async def _mirror_to_melook_hala(built_text, shot, msg):
+async def _mirror_to_melook_hala(built_text, shot, msg, single_caption_only=False):
     """Mirror each successful Hunter post to ONE of three destinations in round robin.
 
     Each destination gets its own affiliate tag; duplicates stay suppressed.
@@ -3686,9 +3803,9 @@ async def _mirror_to_melook_hala(built_text, shot, msg):
             framed = add_frame(shot, chan_tag)
             img = io.BytesIO(framed)
             img.name = "product.jpg"
-            await client.send_file(chan, img, caption=chan_text[:1024], force_document=False, parse_mode=pm)
+            await _send_complete_post(client, chan, chan_text, pm, media=img, single_caption_only=single_caption_only)
         else:
-            await client.send_message(chan, chan_text, parse_mode=pm)
+            await _send_complete_post(client, chan, chan_text, pm)
         print(f"   ✅ اتنقل لـ {chan} (تاج {chan_tag})")
         SENT_TODAY[dedup_key] = _now_ts()
         save_sent_today(SENT_TODAY)
