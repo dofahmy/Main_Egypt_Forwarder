@@ -1740,49 +1740,93 @@ def _amazon_test_add_frames(page):
         print(f"⚠️ تعذر رسم الفريمات: {exc}", flush=True)
         return {}
 
-def _amazon_test_build_clip(page):
-    """Dynamically crop real Amazon product detail columns, including seller info.
+def _amazon_test_first_box(page, selectors):
+    for sel in selectors:
+        try:
+            loc = page.locator(sel)
+            if loc.count() > 0:
+                box = loc.first.bounding_box()
+                if box and box.get('width', 0) > 10 and box.get('height', 0) > 10:
+                    return box
+        except Exception:
+            pass
+    return None
 
-    The crop is measured from the rendered page, not a fixed 720px height,
-    and deliberately excludes reviews and recommendation sections.
+
+def _amazon_test_build_clip(page):
+    """Crop to the three REAL Amazon columns, eliminating external whitespace.
+
+    This is a real DOM screenshot: no reconstructed product cards, fake content,
+    stretching, padded canvas or screenshots of recommendations/reviews.
     """
-    metrics = page.evaluate(r"""() => {
-      const find = selectors => {
+    viewport = page.viewport_size or {"width": 1500, "height": 1200}
+    width = float(viewport["width"])
+    data = page.evaluate(r"""() => {
+      const get = selectors => {
         for (const sel of selectors) {
-          const el=[...document.querySelectorAll(sel)].find(e=>{
-            const r=e.getBoundingClientRect(), s=getComputedStyle(e);
-            return r.width>30 && r.height>15 && s.display!=='none' && s.visibility!=='hidden';
-          });
-          if (el) {
-            const r=el.getBoundingClientRect();
-            return {x:r.left,y:r.top,right:r.right,bottom:r.bottom};
+          for (const el of document.querySelectorAll(sel)) {
+            const r=el.getBoundingClientRect(), st=getComputedStyle(el);
+            if(r.width>25 && r.height>12 && st.display!=='none' &&
+               st.visibility!=='hidden')
+              return {x:r.left,y:r.top,right:r.right,bottom:r.bottom};
           }
         }
         return null;
       };
-      const title=find(['#titleSection','#title_feature_div','#productTitle']);
-      const img=find(['#imgTagWrapperId','#main-image-container','#landingImage']);
-      const seller=find(['[data-amazon-shot-frame]:last-of-type',
-          '#tabular-buybox','#shipsFromSoldByInsideBuyBox_feature_div',
-          '#merchantInfoFeature_feature_div','#merchantInfo']);
-      const buybox=find(['#desktop_buybox','#buybox','#rightCol']);
-      return {title,img,seller,buybox};
+      const frames=[...document.querySelectorAll('[data-amazon-shot-frame]')]
+        .map(el=>el.getBoundingClientRect())
+        .map(r=>({x:r.left,y:r.top,right:r.right,bottom:r.bottom}));
+      return {
+        title:get(['#titleSection','#title_feature_div','#productTitle']),
+        image:get(['#imgTagWrapperId','#main-image-container','#landingImage']),
+        price:get(['#corePriceDisplay_desktop_feature_div','#corePrice_feature_div']),
+        buybox:get(['#desktop_buybox','#buybox','#rightCol']),
+        seller:get(['#tabular-buybox','#shipsFromSoldByInsideBuyBox_feature_div',
+                    '#merchantInfoFeature_feature_div','#merchantInfo']),
+        iconfarm:get(['#icon-farm-container','#iconfarmv2_feature_div']),
+        frames
+      };
     }""")
-    vp = page.viewport_size or {'width':1850,'height':1200}
-    boxes = [metrics.get(k) for k in ('title','img','seller','buybox')]
-    boxes=[x for x in boxes if x]
-    # Keep the top of the product without Amazon-wide promotional banners.
-    top=max(0, min((b['y'] for b in boxes),default=90)-24)
-    # Seller/shipper sometimes sits below a long buybox. Expand down to it.
-    bottom=max((b['bottom'] for b in boxes),default=850)+20
-    if metrics.get('buybox') and metrics['buybox']['bottom'] > top+1140:
-        # Avoid extremely long sidebars from recommended sellers/Prime upsells.
-        bottom=min(bottom,top+1140)
-    else:
-        bottom=min(bottom,top+1080)
-    bottom=max(bottom,top+650)
-    return {'x': 70.0, 'y': float(top), 'width': float(min(1720,vp['width']-80)),
-            'height': float(bottom-top)}
+    required=[data[k] for k in ('title','image','buybox') if data.get(k)]
+    if len(required)<3:
+        raise RuntimeError('لم تظهر الأعمدة الثلاثة بالكامل — جرّبي عرضًا أكبر')
+    if min(v['x'] for v in required)<-3 or max(v['right'] for v in required)>width+3:
+        raise RuntimeError('أحد أعمدة المنتج مقصوص خارج النافذة')
+
+    # Only top-of-page real product elements define the crop.
+    top=max(0, min(v['y'] for v in required)-13)
+    horizontal=[data[k] for k in ('title','image','buybox') if data.get(k)]
+    # Amazon's #rightCol etc can contain full-width wrappers. Keep only if sane.
+    left=max(0,min(v['x'] for v in horizontal)-13)
+    right=min(width,max(v['right'] for v in horizontal)+13)
+    # Trim outer whitespace, but don't accidentally crop a thumbnail strip.
+    thumbnail=_amazon_test_first_box(page,['#altImages','#imageBlock','#leftCol'])
+    if thumbnail and thumbnail['x']>=0 and thumbnail['x']<left:
+        left=max(0,thumbnail['x']-9)
+    useful=[data[k] for k in ('title','image','price','seller','iconfarm') if data.get(k)]
+    useful += [r for r in data['frames'] if r['y']<top+920]
+    bottom=max(r['bottom'] for r in useful)+18
+    # Keep the original Amazon three-column layout. Trim low-value product
+    # details underneath the buy controls to make the thumbnail more legible.
+    # Never stretch pixels, fake text, or rescale product photos independently.
+    # Preserve the actual layout, but avoid the ultra-wide 2.3:1 crop that
+    # shrinks everything inside a Telegram bubble. Try to include a little
+    # more useful vertical content (up to 810px) without reaching suggestions.
+    # No stretching or adding blank padding: take only existing page pixels.
+    target_height=(right-left)/1.88
+    bottom=max(bottom, top+min(target_height, 810))
+    bottom=min(bottom, top+810)
+    # Respect actual page height if the product section is unusually short.
+    bottom=min(bottom, page.evaluate('document.documentElement.scrollHeight')-5)
+    clip={'x':float(left),'y':float(top),
+          'width':float(right-left),'height':float(bottom-top)}
+    if clip['width']<900 or clip['height']<450:
+        raise RuntimeError('لقطة المنتج صغيرة بصورة غير طبيعية')
+    print(f'📐 [CROP] {clip["width"]:.0f} × {clip["height"]:.0f} '
+          f'({clip["width"]/clip["height"]:.2f}:1) — بدون هوامش خارجية أو تغيير بيانات',flush=True)
+    return clip
+
+
 
 def _shot_and_price_sync(asin, smid=None):
     """Arabic Amazon real-page screenshot, using the approved standalone test layout.
@@ -1799,8 +1843,8 @@ def _shot_and_price_sync(asin, smid=None):
         try:
             pw = sync_playwright().start()
             kwargs = dict(
-                viewport={"width": 1850, "height": 1200},
-                locale="ar-EG", device_scale_factor=1,
+                viewport={"width": 1440, "height": 1050},
+                locale="ar-EG", device_scale_factor=2,
                 args=["--lang=ar-EG", "--no-sandbox", "--disable-dev-shm-usage"],
                 ignore_default_args=["--disable-extensions"],
             )
@@ -1887,11 +1931,28 @@ def _shot_and_price_sync(asin, smid=None):
             page.wait_for_timeout(1200)
             if not _ensure_no_cookie_overlay(page):
                 return None, None, page_price
+            # Keep Railway's established 15% font size and font-weight=500.
+            # Adopt only the approved TEST crop, viewport and 2x render resolution.
             _amazon_test_improve_text_readability(page, scale=1.15)
             page.wait_for_timeout(650)
-            frames = _amazon_test_add_frames(page)
-            page.wait_for_timeout(350)
-            clip = _amazon_test_build_clip(page)
+            frames = None
+            clip = None
+            crop_errors = []
+            for window_width in (1440, 1366, 1600):
+                try:
+                    page.set_viewport_size({"width": window_width, "height": 1050})
+                    page.evaluate("window.scrollTo(0, 0)")
+                    page.wait_for_timeout(350)
+                    frames = _amazon_test_add_frames(page)
+                    page.wait_for_timeout(200)
+                    clip = _amazon_test_build_clip(page)
+                    print(f"   📐 [AR TEST CROP] viewport={window_width}px; "
+                          f"crop={clip['width']:.0f}×{clip['height']:.0f}; 2x", flush=True)
+                    break
+                except Exception as crop_exc:
+                    crop_errors.append(f"{window_width}: {crop_exc}")
+            if clip is None:
+                raise RuntimeError("Arabic screenshot crop failed: " + " | ".join(crop_errors))
             if not frames.get("price"):
                 # Avoid publishing a product screenshot missing its primary
                 # price highlight. Other frames are optional by page structure.
