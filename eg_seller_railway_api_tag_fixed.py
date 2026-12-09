@@ -1537,197 +1537,388 @@ def _amazon_page_block_reason(page, require_product=False):
     except Exception as e:
         return f'page verification failed: {type(e).__name__}'
 
+
+
+# ===== Verified Arabic Amazon screenshot test: embedded for Railway deployment =====
+def _amazon_test_apply_clean_view(page):
+    # Keep the real page, only remove sticky/noisy UI that gets in the way.
+    js = r"""
+    () => {
+      const hide = [
+        '#nav-main',
+        '#nav-belt',
+        '#nav-progressive-subnav',
+        '#nav-subnav',
+        '#rhf',
+        '#desktop-dp-sims_session-similarities-sims-feature',
+        '#desktop-dp-sims_purchase-similarities-sims-feature',
+        '#sims-fbt',
+        '#reviewsMedley',
+        '#dp-container + *',
+        '.apm-scrollspy-nav',
+      ];
+      hide.forEach(sel => {
+        try {
+          document.querySelectorAll(sel).forEach(el => el.style.display = 'none');
+        } catch(e) {}
+      });
+      const body = document.body;
+      if (body) body.style.background = '#ffffff';
+    }
+    """
+    try:
+        page.evaluate(js)
+    except Exception:
+        pass
+
+def _amazon_test_improve_text_readability(page, scale=1.15):
+    """Enlarge REAL Amazon page text only; leave images/labels/content unchanged.
+
+    Apply after the page loads, BEFORE measuring/redrawing the red frames.
+    Limit edits to visible product details and buybox text to avoid changing
+    the page chrome, thumbnails, icons, or injected annotations.
+    """
+    changed = page.evaluate(r"""(scale) => {
+      const roots = ['#centerCol', '#rightCol', '#leftCol', '#desktop_buybox', '#buybox'];
+      const seen = new Set();
+      let count = 0;
+      for (const selector of roots) {
+        const root = document.querySelector(selector);
+        if (!root) continue;
+        for (const el of root.querySelectorAll('*')) {
+          if (seen.has(el)) continue;
+          seen.add(el);
+          if (el.closest('button, svg, script, style, noscript, select, textarea, .a-icon, #imgTagWrapperId, #altImages')) continue;
+          // Only scale actual on-page text-bearing elements, not layout wrappers.
+          if (![...el.childNodes].some(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim())) continue;
+          const css = getComputedStyle(el);
+          if (css.display === 'none' || css.visibility === 'hidden') continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 5 || r.height < 5 || r.top > 980 || r.bottom < 0) continue;
+          const size = parseFloat(css.fontSize);
+          if (!(size >= 10 && size <= 25)) continue;
+          el.style.fontSize = `${(size * scale).toFixed(2)}px`;
+          const weight = parseInt(css.fontWeight, 10) || 400;
+          if (weight === 400) el.style.fontWeight = '500';
+          count++;
+        }
+      }
+      return count;
+    }""", scale)
+    print(f"🔠 تحسين وضوح الخط 15% في {changed} عنصر نصي من صفحة أمازون", flush=True)
+
+def _amazon_test_add_frames(page):
+    """Draw frames around actual Amazon elements; return detected section diagnostics."""
+    js = r"""
+    () => {
+      document.querySelectorAll('[data-amazon-shot-frame]').forEach(n => n.remove());
+      const visible = el => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const st = getComputedStyle(el);
+        return r.width > 10 && r.height > 8 &&
+          st.display !== 'none' && st.visibility !== 'hidden';
+      };
+      const bounds = elements => {
+        const rects = elements.filter(visible).map(el => el.getBoundingClientRect());
+        if (!rects.length) return null;
+        return {
+          x: Math.min(...rects.map(r => r.left)),
+          y: Math.min(...rects.map(r => r.top)),
+          right: Math.max(...rects.map(r => r.right)),
+          bottom: Math.max(...rects.map(r => r.bottom))
+        };
+      };
+      const draw = (rect, padding=7) => {
+        if (!rect) return null;
+        const left = Math.max(0, rect.x - padding);
+        const top = Math.max(0, rect.y - padding);
+        const width = rect.right - rect.x + 2*padding;
+        const height = rect.bottom - rect.y + 2*padding;
+        if (width < 20 || height < 12 || width > 470 || height > 200) return null;
+        const frame = document.createElement('div');
+        frame.setAttribute('data-amazon-shot-frame', 'true');
+        Object.assign(frame.style, {
+          position: 'absolute', left: `${left + scrollX}px`,
+          top: `${top + scrollY}px`, width: `${width}px`, height: `${height}px`,
+          border: '3px solid #d62828', boxSizing: 'border-box',
+          pointerEvents: 'none', zIndex: '2147483600'
+        });
+        document.body.appendChild(frame);
+        return {left, top, right: left+width, bottom: top+height};
+      };
+      const findFirst = sels => {
+        for (const sel of sels) {
+          const el = Array.from(document.querySelectorAll(sel)).find(visible);
+          if (el) return el;
+        }
+        return null;
+      };
+      const output = {price:false, quantity_offer:false, seller:false};
+      const priceRoot = findFirst([
+        '#corePriceDisplay_desktop_feature_div',
+        '#corePrice_feature_div', '[data-feature-name="corePrice"]'
+      ]);
+      if (priceRoot) {
+        const find = sels => {
+          for (const sel of sels) {
+            const found = Array.from(priceRoot.querySelectorAll(sel)).find(el => {
+              const r=el.getBoundingClientRect();
+              return visible(el) && r.width < 320;
+            });
+            if (found) return found;
+          }
+          return null;
+        };
+        const current = find(['.priceToPay .a-price', '.priceToPay',
+          '.a-price:not(.a-text-price):not(.a-price-strike)', '.a-price-whole']);
+        const percent = find(['.savingsPercentage','[class*="savingsPercentage"]']);
+        const old = find(['.basisPrice .a-text-price', '.basisPrice',
+          '.a-text-price:not(.a-offscreen)', '.a-price-strike']);
+        const selected = [current,percent,old].filter(Boolean);
+        if (current && old) {
+          const c = current.getBoundingClientRect(), o=old.getBoundingClientRect();
+          if (Math.abs(o.top-c.top)>110 || Math.abs(o.right-c.right)>350) selected.splice(selected.indexOf(old),1);
+        }
+        const rect=bounds(selected);
+        if (rect) {
+          // Guarantee original price is fully inside the red rectangle, not touching the edge.
+          const framed=draw(rect, 10);
+          output.price=!!framed;
+        }
+      }
+
+      const buybox = findFirst(['#desktop_buybox','#buybox','#rightCol']);
+      if (buybox) {
+        // Require an actual quantity + discount statement in one compact on-page element.
+        // Ignore text from large parent containers.
+        const qty = /(?:اشتري?|اشترِ|احصل على|عند شراء|قطع(?:ة|تين)?|buy\\s*\\d|buy\\s+\\w+\\s+or\\s+more)/i;
+        const saving = /(?:وف[ّر]|وفر|خصم|بسعر|مجان(?:ا|ًا)|save\\s*\\d|\\d+%\\s*off|discount)/i;
+        const candidates = [...buybox.querySelectorAll('div,span,p,a,label')]
+          .filter(visible).filter(el => {
+            const t=(el.innerText||'').replace(/\\s+/g,' ').trim();
+            const r=el.getBoundingClientRect();
+            return t.length>=9 && t.length<=170 && r.width>=80 && r.width<=340 &&
+              r.height<=110 && qty.test(t) && saving.test(t);
+          }).sort((a,b)=>(a.innerText||'').length-(b.innerText||'').length);
+        const quantity = candidates.find(el => !el.querySelector('button, input, select'));
+        if (quantity) output.quantity_offer=!!draw(bounds([quantity]),7);
+
+        // Use tightly scoped seller/shipper DOM nodes, never the entire purchase panel.
+        const sellerSelectors = [
+          '#tabular-buybox', '#shipsFromSoldByInsideBuyBox_feature_div',
+          '#merchantInfoFeature_feature_div', '.tabular-buybox-container',
+          '#merchantInfo'
+        ];
+        let seller = findFirst(sellerSelectors);
+        if (seller) {
+          const r=seller.getBoundingClientRect();
+          const text=(seller.innerText||'').trim();
+          if (r.height > 155 || r.width > 380 || text.length > 220) seller=null;
+        }
+        if (!seller) {
+          const all=[...buybox.querySelectorAll('table,div,span')].filter(visible);
+          const candidates=all.filter(el => {
+            const t=(el.innerText||'').replace(/\\s+/g,' ').trim();
+            const r=el.getBoundingClientRect();
+            return t.length>=12 && t.length<150 &&
+              r.width >= 110 && r.width <= 340 && r.height <= 125 &&
+              /(?:الشحن من|الشاحن|البائع|يباع بواسطة|ships from|sold by)/i.test(t);
+          }).sort((a,b)=>b.innerText.length-a.innerText.length);
+          seller=candidates[0] || null;
+        }
+        if (seller) output.seller=!!draw(bounds([seller]),8);
+      }
+      return output;
+    }"""
+    try:
+        result = page.evaluate(js)
+        for key, label in [('price','السعر والخصم'),('quantity_offer','عرض الكمية'),('seller','البائع والشاحن')]:
+            print(f"{'✅' if result.get(key) else '➖'} [FRAME] {label}: {'موجود' if result.get(key) else 'غير محدد في الصفحة'}", flush=True)
+        return result
+    except Exception as exc:
+        print(f"⚠️ تعذر رسم الفريمات: {exc}", flush=True)
+        return {}
+
+def _amazon_test_build_clip(page):
+    """Dynamically crop real Amazon product detail columns, including seller info.
+
+    The crop is measured from the rendered page, not a fixed 720px height,
+    and deliberately excludes reviews and recommendation sections.
+    """
+    metrics = page.evaluate(r"""() => {
+      const find = selectors => {
+        for (const sel of selectors) {
+          const el=[...document.querySelectorAll(sel)].find(e=>{
+            const r=e.getBoundingClientRect(), s=getComputedStyle(e);
+            return r.width>30 && r.height>15 && s.display!=='none' && s.visibility!=='hidden';
+          });
+          if (el) {
+            const r=el.getBoundingClientRect();
+            return {x:r.left,y:r.top,right:r.right,bottom:r.bottom};
+          }
+        }
+        return null;
+      };
+      const title=find(['#titleSection','#title_feature_div','#productTitle']);
+      const img=find(['#imgTagWrapperId','#main-image-container','#landingImage']);
+      const seller=find(['[data-amazon-shot-frame]:last-of-type',
+          '#tabular-buybox','#shipsFromSoldByInsideBuyBox_feature_div',
+          '#merchantInfoFeature_feature_div','#merchantInfo']);
+      const buybox=find(['#desktop_buybox','#buybox','#rightCol']);
+      return {title,img,seller,buybox};
+    }""")
+    vp = page.viewport_size or {'width':1850,'height':1200}
+    boxes = [metrics.get(k) for k in ('title','img','seller','buybox')]
+    boxes=[x for x in boxes if x]
+    # Keep the top of the product without Amazon-wide promotional banners.
+    top=max(0, min((b['y'] for b in boxes),default=90)-24)
+    # Seller/shipper sometimes sits below a long buybox. Expand down to it.
+    bottom=max((b['bottom'] for b in boxes),default=850)+20
+    if metrics.get('buybox') and metrics['buybox']['bottom'] > top+1140:
+        # Avoid extremely long sidebars from recommended sellers/Prime upsells.
+        bottom=min(bottom,top+1140)
+    else:
+        bottom=min(bottom,top+1080)
+    bottom=max(bottom,top+650)
+    return {'x': 70.0, 'y': float(top), 'width': float(min(1720,vp['width']-80)),
+            'height': float(bottom-top)}
+
 def _shot_and_price_sync(asin, smid=None):
-    """نسخة طبق الأصل من take_shot_and_price بتاعة التست:
-       ياخد سكرين شوت لصورة+عنوان+سعر المنتج، ويرجّع (الصورة، مكان السعر نسبة للقص)."""
+    """Arabic Amazon real-page screenshot, using the approved standalone test layout.
+
+    Keep Amazon API and extra-discount workflow unchanged. Product pictures and
+    prices come from the Amazon page; red frames are drawn over its real DOM.
+    Returns (image_bytes, None, current_page_price).
+    """
     if not PLAYWRIGHT:
-        return None, None
+        return None, None, None
+    # Playwright screenshots are serialized by the existing monitored executor.
     for use_chrome in ((False,) if SERVER_MODE else (True, False)):
         pw = ctx = None
         try:
             pw = sync_playwright().start()
-            kwargs = dict(viewport={"width": 1280, "height": 1100}, locale="ar-EG", device_scale_factor=2,
-                          args=["--lang=ar-EG", "--no-sandbox", "--disable-dev-shm-usage"], ignore_default_args=["--disable-extensions"])
+            kwargs = dict(
+                viewport={"width": 1850, "height": 1200},
+                locale="ar-EG", device_scale_factor=1,
+                args=["--lang=ar-EG", "--no-sandbox", "--disable-dev-shm-usage"],
+                ignore_default_args=["--disable-extensions"],
+            )
             if use_chrome:
-                kwargs["channel"] = "chrome"; kwargs["headless"] = False
+                kwargs["channel"] = "chrome"
+                kwargs["headless"] = False
             else:
                 kwargs["headless"] = True
             ctx = pw.chromium.launch_persistent_context(_PROFILE, **kwargs)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.context.add_cookies([{"name": "lc-acbeg", "value": "ar_EG",
-                                       "domain": ".amazon.eg", "path": "/"}])
+            page.context.add_cookies([
+                {"name": "lc-acbeg", "value": "ar_EG", "domain": ".amazon.eg", "path": "/"},
+                {"name": "i18n-prefs", "value": "EGP", "domain": ".amazon.eg", "path": "/"},
+            ])
             url = f"https://www.amazon.eg/-/ar/dp/{asin}"
             if smid:
                 url += f"?smid={smid}"
-            page.goto(url, wait_until="domcontentloaded", timeout=40000)
-            time.sleep(3)
-            _blocked = _amazon_page_block_reason(page, require_product=True)
-            if _blocked:
-                print(f"   🛑 [SHOT] {asin}: {_blocked} — no image saved", flush=True)
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(2500)
+            blocked = _amazon_page_block_reason(page, require_product=True)
+            if blocked:
+                print(f"   🛑 [SHOT] {asin}: {blocked} — no image saved", flush=True)
                 return None, None, None
+            page.wait_for_timeout(1500)
 
-            # لو المنتج فيه "الاشتراك والتوفير"، نضغط "الشراء لمرة واحدة"
-            # عشان الصفحة تعرض السعر العادي مش سعر الاشتراك (قبل السكرين شوت)
+            # Keep the prior one-time purchase choice, rather than screenshot a
+            # subscription price with a different offer condition.
             try:
-                _body_chk = page.evaluate("() => document.body.innerText")
-                if "الاشتراك والتوفير" in _body_chk:
-                    for _sel in ("#newAccordionRow", "#buyOneTimeRow",
-                                 "#oneTimeBuyBox_feature_div",
-                                 "text=الشراء لمرة واحدة"):
+                body_check = page.evaluate("() => document.body.innerText")
+                if "الاشتراك والتوفير" in body_check:
+                    for selector in ("#newAccordionRow", "#buyOneTimeRow",
+                                     "#oneTimeBuyBox_feature_div", "text=الشراء لمرة واحدة"):
                         try:
-                            _el = page.query_selector(_sel)
-                            if _el and _el.bounding_box():
-                                _el.scroll_into_view_if_needed()
-                                time.sleep(0.3)
-                                _el.click(timeout=3000)
-                                time.sleep(2)   # نستنى الواجهة تتحدّث
+                            item = page.query_selector(selector)
+                            if item and item.bounding_box():
+                                item.click(timeout=2500)
+                                page.wait_for_timeout(1200)
                                 break
                         except Exception:
                             continue
             except Exception:
                 pass
 
-            # نخلي الصفحة بالحجم الطبيعي بدل zoom-out القديم (67%)
-            # ونكبّر العنوان والسعر فقط بدون ما نلخبط حساب أماكن العناصر.
-            try:
-                page.add_style_tag(content="""
-                    #productTitle {font-size: 23px !important; line-height: 1.55 !important;}
-                    #corePriceDisplay_desktop_feature_div .a-price-whole,
-                    #corePrice_feature_div .a-price-whole,
-                    #apex_desktop .a-price-whole {font-size: 32px !important;}
-                    #corePriceDisplay_desktop_feature_div .a-price,
-                    #corePrice_feature_div .a-price {line-height: 1.35 !important;}
-                """)
-                time.sleep(0.6)
-            except Exception:
-                pass
-
-            def _box(selectors):
-                for s in selectors:
-                    try:
-                        el = page.query_selector(s)
-                        if el:
-                            b = el.bounding_box()
-                            if b and b["height"] > 20:
-                                return b
-                    except Exception:
-                        pass
-                return None
-
-            img_box = _box(["#imgTagWrapperId", "#main-image-container",
-                            "#imageBlock", "#leftCol", "#altImages"])
-            center_box = _box(["#centerCol", "#title_feature_div", "#productTitle"])
-            price_box = _box(["#corePriceDisplay_desktop_feature_div span.a-price",
-                              "#corePrice_feature_div span.a-price",
-                              "#apex_desktop span.a-price",
-                              "span.priceToPay",
-                              "#corePriceDisplay_desktop_feature_div",
-                              "#corePrice_feature_div"])
-            # نسبة الخصم (زي "خصم 28%") — بتكون جنب السعر، نضمّها للمربع
-            pct_box = _box([".savingsPercentage",
-                            "#corePriceDisplay_desktop_feature_div .savingsPercentage",
-                            "#corePrice_feature_div .savingsPercentage"])
-            if price_box and pct_box:
-                _x1 = min(price_box["x"], pct_box["x"])
-                _y1 = min(price_box["y"], pct_box["y"])
-                _x2 = max(price_box["x"] + price_box["width"], pct_box["x"] + pct_box["width"])
-                _y2 = max(price_box["y"] + price_box["height"], pct_box["y"] + pct_box["height"])
-                price_box = {"x": _x1, "y": _y1, "width": _x2 - _x1, "height": _y2 - _y1}
-
-            # نقرا قيمة السعر الفعلية من الصفحة (عشان الـ API أحياناً متأخّر)
+            # Retain existing on-page price/extra offer detection used to build
+            # the post text. Do not infer discounts from visual frames.
             page_price = None
-            for psel in ("#corePriceDisplay_desktop_feature_div .a-price .a-offscreen",
-                         "#corePrice_feature_div .a-price .a-offscreen",
-                         "span.a-price span.a-offscreen",
-                         "#priceblock_ourprice", "#priceblock_dealprice"):
+            for price_sel in (
+                "#corePriceDisplay_desktop_feature_div .a-price .a-offscreen",
+                "#corePrice_feature_div .a-price .a-offscreen",
+                "span.priceToPay .a-offscreen",
+                "span.a-price span.a-offscreen",
+                "#priceblock_ourprice", "#priceblock_dealprice",
+            ):
                 try:
-                    pe = page.query_selector(psel)
+                    pe = page.query_selector(price_sel)
                     if pe:
                         txt = pe.inner_text() or pe.text_content() or ""
-                        nums = re.findall(r"[\d,]+(?:\.\d+)?", txt.replace("\xa0", ""))
-                        for n in nums:
-                            v = float(n.replace(",", ""))
-                            if v > 0:
-                                page_price = v
+                        for n in re.findall(r"[\d,]+(?:\.\d+)?", txt.replace("\xa0", "")):
+                            val = float(n.replace(",", ""))
+                            if val > 0:
+                                page_price = val
                                 break
                     if page_price:
                         break
                 except Exception:
                     pass
-
-            # نقرا الخصومات الإضافية من الصفحة (وفر عند الدفع/كوبون/كمية)
             _LAST_EXTRA_DISC.pop(asin, None)
             try:
-                _body = page.evaluate("() => document.body.innerText")
-                _found_extra = _parse_extra_discounts(_body)
-                _LAST_EXTRA_DISC[asin] = _found_extra
-                if any(_found_extra.values()):
-                    print(f"   🛒 [EXTRA OFFERS] {asin}: {_found_extra}", flush=True)
+                body = page.evaluate("() => document.body.innerText")
+                extras = _parse_extra_discounts(body)
+                _LAST_EXTRA_DISC[asin] = extras
+                if any(extras.values()):
+                    print(f"   🛒 [EXTRA OFFERS] {asin}: {extras}", flush=True)
                 else:
                     print(f"   ℹ️ [EXTRA OFFERS] {asin}: no matching discount text on page", flush=True)
-            except Exception as _extra_err:
+            except Exception as e:
                 _LAST_EXTRA_DISC[asin] = {}
-                print(f"   ⚠️ [EXTRA OFFERS] {asin}: page text unavailable: {type(_extra_err).__name__}", flush=True)
+                print(f"   ⚠️ [EXTRA OFFERS] {asin}: {type(e).__name__}", flush=True)
 
-            if not img_box or not center_box or not price_box:
-                print(f"   🛑 [SHOT] {asin}: incomplete product layout — skipping screenshot", flush=True)
-                return None, None, page_price
-
-            top = max(0, img_box["y"] - 12)
-            # الطول: لحد أبعد نقطة (صورة المنتج أو السعر + مساحة تحته للمشطوب)
-            bottoms = [img_box["y"] + img_box["height"] + 15]
-            if price_box:
-                bottoms.append(price_box["y"] + price_box["height"] + int(price_box["height"] * 0.9) + 15)
-            bottom = max(bottoms)
-            boxes = [b for b in (img_box, center_box, price_box) if b]
-            left = max(0, min(b["x"] for b in boxes) - 12)
-            right = min(1280, max(b["x"] + b["width"] for b in boxes) + 12)
-            h = bottom - top
-            print(f"   ✂️ القص: {right-left:.0f}×{h:.0f}px")
+            # Exact approved test presentation: Arabic, enlarged original page
+            # text, frames on real price, volume offer and seller/shipper blocks.
+            _amazon_test_apply_clean_view(page)
+            page.evaluate("window.scrollTo(0, 0)")
+            page.wait_for_timeout(1200)
             if not _ensure_no_cookie_overlay(page):
                 return None, None, page_price
-            shot = page.screenshot(
-                clip={"x": left, "y": top, "width": right - left, "height": h},
-                type="jpeg", quality=94)
-
-            # Screenshot DPR=2: إحداثيات Playwright بوحدات CSS، لكن الصورة بوحدات pixels.
-            rel_price = None
-            if price_box:
-                rel_price = {
-                    "x": (price_box["x"] - left) * 2,
-                    "y": (price_box["y"] - top) * 2,
-                    "w": price_box["width"] * 2,
-                    "h": price_box["height"] * 2,
-                }
-                # يمين العنوان (بداية العنوان في RTL) — عشان الحد اليمين للفريم يتحاذى معاها
-                if center_box:
-                    rel_price["title_right"] = ((center_box["x"] + center_box["width"]) - left) * 2
-            return shot, rel_price, page_price
+            _amazon_test_improve_text_readability(page, scale=1.15)
+            page.wait_for_timeout(650)
+            frames = _amazon_test_add_frames(page)
+            page.wait_for_timeout(350)
+            clip = _amazon_test_build_clip(page)
+            if not frames.get("price"):
+                # Avoid publishing a product screenshot missing its primary
+                # price highlight. Other frames are optional by page structure.
+                print(f"   ⚠️ [SHOT] {asin}: price frame not found; screenshot unavailable", flush=True)
+                return None, None, page_price
+            shot = page.screenshot(clip=clip, type="jpeg", quality=94)
+            print(f"   📸 [AR TEST SHOT] {asin}: {clip['width']:.0f}×{clip['height']:.0f}; "
+                  f"price={frames.get('price')}, qty={frames.get('quantity_offer')}, "
+                  f"seller={frames.get('seller')}", flush=True)
+            return shot, None, page_price
         except Exception as e:
-            if not use_chrome:
-                print(f"   ⚠️ فشل سكرين شوت المنتج الواحد: {str(e)[:80]}")
+            print(f"   ⚠️ [AR TEST SHOT] {asin}: {type(e).__name__}: {str(e)[:140]}", flush=True)
         finally:
             try:
                 if ctx: ctx.close()
                 if pw: pw.stop()
-            except:
+            except Exception:
                 pass
     return None, None, None
 
 async def get_shot_with_frame(asin, smid=None):
-    """للمنتج الواحد: سكرين شوت + فريم وتاج حوالين السعر (زي التست بالظبط).
-       يرجّع (الصورة، سعر الصفحة)."""
+    """New verified Arabic screenshot frames are drawn directly on Amazon DOM."""
     loop = asyncio.get_running_loop()
-    shot, pbox, page_price = await loop.run_in_executor(_EXECUTOR, _shot_and_price_sync, asin, smid)
-    if shot and pbox:
-        try:
-            shot = add_price_frame(shot, pbox)
-            print(f"   👑 اتحط الفريم والتاج حوالين السعر")
-        except Exception as e:
-            print(f"   ⚠️ مقدرتش أحط الفريم: {str(e)[:50]}")
-    elif shot:
-        print(f"   ⚠️ مالقيتش مكان السعر — البوست هيتبعت من غير فريم")
+    shot, _unused_price_box, page_price = await loop.run_in_executor(
+        _EXECUTOR, _shot_and_price_sync, asin, smid)
     return shot, page_price
+
 
 def _screenshot_sync(asin_or_url, is_url=False, tall=False, smid=None):
     """ياخد سكرين شوت لصفحة منتج (بالـ ASIN) أو لأي URL (is_url=True).
@@ -2085,7 +2276,9 @@ async def get_multi_cards(asins):
     return await loop.run_in_executor(_EXECUTOR, _multi_cards_sync, asins)
 async def get_clean_screenshot(asin, smid=None):
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_EXECUTOR, _screenshot_sync, asin, False, False, smid)
+    shot, _unused_price_box, _page_price = await loop.run_in_executor(
+        _EXECUTOR, _shot_and_price_sync, asin, smid)
+    return shot
 async def read_page_price(asin, smid=None):
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_EXECUTOR, _read_price_from_page, asin, smid)
