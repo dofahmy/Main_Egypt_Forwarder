@@ -914,8 +914,6 @@ API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 SOURCES = {
     "@OffersZoneEg":     {"tag": "burmito-21",  "screenshot": True},
     "@Belnos":                {"tag": "burmito-21",  "screenshot": True},
-    "@EGFastDeals":            {"tag": "burmito-21", "screenshot": True},
-    "@Savingsoffers":         {"tag": "burmito-21", "screenshot": True},
     "@melook_content":        {"tag": "burmito-21", "screenshot": False},
     "@Dina_Contents":         {"tag": "burmito-21", "screenshot": True},
     "@dodohanem":             {"tag": "burmito-21", "screenshot": True},
@@ -925,10 +923,10 @@ SOURCES = {
 SOURCE_TAGS = {k.lstrip("@").lower(): "burmito-21" for k, v in SOURCES.items()}
 SCREENSHOT_SOURCES = {k.lstrip("@").lower() for k, v in SOURCES.items() if v["screenshot"]}
 # القنوات اللي بنبني بوستها من بيانات أمازون (بدل نقل نص البوست)
-BUILD_POST_SOURCES = {"OffersZoneEg", "belnos", "egfastdeals", "savingsoffers", "dodohanem", "elwyy", "dina_contents"}
+BUILD_POST_SOURCES = {"offerszoneeg", "belnos", "dodohanem", "elwyy", "dina_contents"}
 # قنوات لازم يكون المنتج فيها البائع أمازون والشاحن أمازون
 # + مابناخدش منها بوستات بحث/أقسام ولا بروموشن خالص
-AMAZON_ONLY_SOURCES = {"OffersZoneEg", "belnos", "egfastdeals", "savingsoffers"}
+AMAZON_ONLY_SOURCES = {"offerszoneeg", "belnos"}
 def is_amazon_seller_shipper(data):
     """يرجّع True لو البائع أمازون والشاحن أمازون (للقنوات المشروطة)"""
     if not data:
@@ -975,11 +973,9 @@ def _in_time_window(uname):
     else:  # نافذة بتعدّي منتصف الليل (زي 22 لـ 3)
         return egypt_hour >= start or egypt_hour < end
 # قنوات بوستاتها اللي مفيهاش خصم بتاخد جملة من ملف خاص (headlines_nodisc_eg.txt)
-NODISC_HEADLINE_SOURCES = {"egfastdeals"}
+NODISC_HEADLINE_SOURCES = set()
 # حد أدنى للخصم لكل قناة (القنوات اللي مش هنا = مفيش حد أدنى)
-MIN_DISCOUNT = {
-    "egfastdeals": 40,   # كنز: 40% أو أكتر بس
-}
+MIN_DISCOUNT = {}
 # حد أقصى للسعر: منتج أغلى من كده مايتبعتش (لكل قناة)
 MAX_PRICE = {
     "belnos": 2000,   # بلنوس: مايتبعتش أي منتج أغلى من 2000 جنيه
@@ -1120,8 +1116,6 @@ async def _send_complete_post(client, chan, content, parse_mode, media=None,
     return photo
 
 MELOOK_CHANNEL = "@melook_content"
-NOON_RR_CHANNEL = "@NoonDealsEgy"
-NOON_RR_TAG = "fromnoony-21"
 # If enabled, each successful Hunter post is also sent to exactly ONE RR destination.
 MIRROR_HUNTER_TO_MELOOK = False
 HALA_ALLOWED_SOURCES = set()   # مفيش مصدر بيتبعت على هالة تلقائياً (دينا ليها توجيه خاص)
@@ -1138,7 +1132,6 @@ DINA_MARKER = "\u200b\u200c\u200b"   # ZWSP + ZWNJ + ZWSP
 CHANNEL_TAG_OVERRIDE = {
     "@HalaOffersEgypt": "burmito-21",
     "@melook_content": "burmito-21",   # أي حاجة تروح ملوك أو حلا تاخد burmito-21
-    "@NoonDealsEgy": "fromnoony-21",
 }
 # ============ السكرين شوت (في thread منفصل) ============
 _PROFILE = os.getenv("PLAYWRIGHT_PROFILE", str(DATA_DIR / "amazon_browser_profile"))
@@ -2974,7 +2967,7 @@ async def _send_multi_promo_post(client, uname, src_name, resolved_text, msg):
                 for _, k in reserved:
                     latest.pop(k, None)
                 save_sent_today(latest)
-    # Preserve Hunter→Melook/Hala/NoonDealsEgy round-robin with the first verified shot.
+    # Preserve Hunter→Melook/Hala round-robin with the first verified shot.
     if hunter_sent_text and MIRROR_HUNTER_TO_MELOOK:
         await _mirror_to_melook_hala(hunter_sent_text, hunter_sent_shot, msg)
     return True
@@ -3603,7 +3596,7 @@ SUBSTITUTE_SOURCES = {}   # {"@NewChannel": {"tag":..., "screenshot":...}}
 SUBST_TO_ORIGINAL = {}    # {"@NewChannel": "@OriginalChannel"} — نعامل البديلة بمنطق الأصلية
 
 # أول 4 قنوات — دول اللي البوت يسأل عنهم السؤال الموسّع (انقل/بديلة/تجاهل)
-FIRST_FOUR = ["@OffersZoneEg", "@Belnos", "@EGFastDeals"]
+FIRST_FOUR = ["@OffersZoneEg", "@Belnos"]
 
 def _ask_active_sources():
     """يسأل عن كل قناة مصدر. أول 4 قنوات: انقل منها / قناة بديلة / تجاهل.
@@ -3758,10 +3751,10 @@ async def _register_source_handlers():
     client.add_event_handler(_watched_message_handler, events.NewMessage(chats=valid))
     client.add_event_handler(edit_handler, events.MessageEdited(chats=valid))
     if MIRROR_HUNTER_TO_MELOOK:
-        print("   📢 Hunter RR enabled: Melook (burmito-21) → Hala (burmito-21) → NoonDealsEgy (fromnoony-21)")
+        print("   📢 Hunter RR enabled: Melook (burmito-21) → Hala (burmito-21)")
 
 async def _mirror_to_melook_hala(built_text, shot, msg, single_caption_only=False):
-    """Mirror each successful Hunter post to ONE of three destinations in round robin.
+    """Mirror each successful Hunter post to ONE of two destinations in round robin.
 
     Each destination gets its own affiliate tag; duplicates stay suppressed.
     """
@@ -3780,17 +3773,17 @@ async def _mirror_to_melook_hala(built_text, shot, msg, single_caption_only=Fals
     except OSError:
         rr_dir = "."
     rr_path = os.path.join(rr_dir, "hunter_round_robin.json")
-    rr_index = 0
-    try:
-        with open(rr_path, "r", encoding="utf-8") as f:
-            rr_index = int(json.load(f).get("next_index", 0)) % 3
-    except (FileNotFoundError, ValueError, TypeError, json.JSONDecodeError, OSError):
-        pass
     rr_destinations = [
         (MELOOK_CHANNEL, "burmito-21"),
         (HALA_CHANNEL, "burmito-21"),
-        (NOON_RR_CHANNEL, NOON_RR_TAG),
     ]
+    rr_index = 0
+    try:
+        with open(rr_path, "r", encoding="utf-8") as f:
+            # Old three-channel RR state is safely mapped into the new two-channel cycle.
+            rr_index = int(json.load(f).get("next_index", 0)) % len(rr_destinations)
+    except (FileNotFoundError, ValueError, TypeError, json.JSONDecodeError, OSError):
+        pass
     chan, chan_tag = rr_destinations[rr_index]
     print(f"\n📢 [Hunter→{chan}] بوست: {built_text[:45]}...")
     try:
@@ -3918,18 +3911,18 @@ def _run_forever():
         # Railway has no interactive stdin. Configure sources from environment variables.
         global ACTIVE_SOURCES, MIRROR_HUNTER_TO_MELOOK
         raw_sources = os.getenv("ACTIVE_SOURCES", "all").strip()
+        configured = {k.lstrip("@").lower() for k in SOURCES.keys()}
         if raw_sources.lower() in ("", "all", "*"):
-            ACTIVE_SOURCES = {k.lstrip("@").lower() for k in SOURCES.keys()}
+            ACTIVE_SOURCES = configured
         else:
-            ACTIVE_SOURCES = {x.strip().lstrip("@").lower() for x in raw_sources.split(",") if x.strip()}
-            if "egfastamzn" in ACTIVE_SOURCES:
-                ACTIVE_SOURCES.discard("egfastamzn")
-                ACTIVE_SOURCES.add("egfastdeals")
-        ACTIVE_SOURCES.discard("halaamaz")  # Removed source; ignore legacy Railway variable
-        ACTIVE_SOURCES.discard("yo_ayman")  # Removed source; ignore legacy Railway variable
+            requested = {x.strip().lstrip("@").lower() for x in raw_sources.split(",") if x.strip()}
+            ACTIVE_SOURCES = requested & configured
+            ignored = requested - configured
+            if ignored:
+                print(f"⏭️ Ignored removed/unknown Railway sources: {', '.join(sorted(ignored))}", flush=True)
         MIRROR_HUNTER_TO_MELOOK = _env_bool("MIRROR_HUNTER_TO_MELOOK", True)
         print(f"☁️ Railway active sources: {', '.join(sorted(ACTIVE_SOURCES))}")
-        print(f"☁️ Mirror Hunter → Melook/Hala/NoonDealsEgy RR: {MIRROR_HUNTER_TO_MELOOK}")
+        print(f"☁️ Mirror Hunter → Melook/Hala RR: {MIRROR_HUNTER_TO_MELOOK}")
         if not API_ID or not API_HASH:
             raise RuntimeError("Missing TELEGRAM_API_ID / TELEGRAM_API_HASH")
         if not _SESSION_STRING and not Path(str(_SESSION_SOURCE) + ".session").is_file():
@@ -3938,10 +3931,12 @@ def _run_forever():
         # If ACTIVE_SOURCES is provided in .env, allow unattended local starts.
         _configured_sources = os.getenv("ACTIVE_SOURCES", "").strip()
         if _configured_sources:
+            configured = {k.lstrip("@").lower() for k in SOURCES}
             if _configured_sources.lower() in ("all", "*"):
-                ACTIVE_SOURCES = {k.lstrip("@").lower() for k in SOURCES}
+                ACTIVE_SOURCES = configured
             else:
-                ACTIVE_SOURCES = {s.strip().lstrip("@").lower() for s in _configured_sources.split(",") if s.strip()}
+                requested = {s.strip().lstrip("@").lower() for s in _configured_sources.split(",") if s.strip()}
+                ACTIVE_SOURCES = requested & configured
             MIRROR_HUNTER_TO_MELOOK = _env_bool("MIRROR_HUNTER_TO_MELOOK", True)
             print(f"✅ Local config: {', '.join(sorted(ACTIVE_SOURCES))}")
             print(f"✅ Hunter mirror: {MIRROR_HUNTER_TO_MELOOK}")
