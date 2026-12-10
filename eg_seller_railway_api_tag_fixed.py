@@ -1,7 +1,7 @@
 """
 بوت نقل العروض — مصر (تاج حسب القناة المصدر)
 بيتابع قناتين:
-  - @OffersZoneEg → اللينك بالتاج burmito-21
+  - @Savingsoffers → اللينك بالتاج burmito-21
   - @Belnos          → اللينك بالتاج burmito-21
 بياخد الصورة من البوست الأصلي، ويمنع تكرار نفس المنتج في نفس اليوم.
 مفيش أسئلة — بيشتغل على طول.
@@ -912,7 +912,7 @@ API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 # القنوات المصدر: (اسم القناة الأصلي) → (التاج, ياخد سكرين شوت؟)
 # مهم: اكتبي اسم القناة زي ما هو بالظبط على تليجرام (بالحروف الكبيرة والصغيرة الصح)
 SOURCES = {
-    "@OffersZoneEg":     {"tag": "burmito-21",  "screenshot": True},
+    "@Savingsoffers":     {"tag": "burmito-21",  "screenshot": True},
     "@Belnos":                {"tag": "burmito-21",  "screenshot": True},
     "@melook_content":        {"tag": "burmito-21", "screenshot": False},
     "@Dina_Contents":         {"tag": "burmito-21", "screenshot": True},
@@ -923,10 +923,10 @@ SOURCES = {
 SOURCE_TAGS = {k.lstrip("@").lower(): "burmito-21" for k, v in SOURCES.items()}
 SCREENSHOT_SOURCES = {k.lstrip("@").lower() for k, v in SOURCES.items() if v["screenshot"]}
 # القنوات اللي بنبني بوستها من بيانات أمازون (بدل نقل نص البوست)
-BUILD_POST_SOURCES = {"offerszoneeg", "belnos", "dodohanem", "elwyy", "dina_contents"}
+BUILD_POST_SOURCES = {"savingsoffers", "belnos", "dodohanem", "elwyy", "dina_contents"}
 # قنوات لازم يكون المنتج فيها البائع أمازون والشاحن أمازون
 # + مابناخدش منها بوستات بحث/أقسام ولا بروموشن خالص
-AMAZON_ONLY_SOURCES = {"offerszoneeg", "belnos"}
+AMAZON_ONLY_SOURCES = {"savingsoffers", "belnos"}
 def is_amazon_seller_shipper(data):
     """يرجّع True لو البائع أمازون والشاحن أمازون (للقنوات المشروطة)"""
     if not data:
@@ -3850,7 +3850,7 @@ SUBSTITUTE_SOURCES = {}   # {"@NewChannel": {"tag":..., "screenshot":...}}
 SUBST_TO_ORIGINAL = {}    # {"@NewChannel": "@OriginalChannel"} — نعامل البديلة بمنطق الأصلية
 
 # أول 4 قنوات — دول اللي البوت يسأل عنهم السؤال الموسّع (انقل/بديلة/تجاهل)
-FIRST_FOUR = ["@OffersZoneEg", "@Belnos"]
+FIRST_FOUR = ["@Savingsoffers", "@Belnos"]
 
 def _ask_active_sources():
     """يسأل عن كل قناة مصدر. أول 4 قنوات: انقل منها / قناة بديلة / تجاهل.
